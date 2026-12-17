@@ -16,6 +16,7 @@ jobs:
           python-version: "3.13"
           cache: pip
       - run: python -m pip install -r requirements-dev.txt
+      - run: rm -rf docs  # proves tests read nothing under docs/ (gate cache_ignore)
       - run: python scripts/check.py
 
   secrets:
