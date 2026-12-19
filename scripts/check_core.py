@@ -19,6 +19,7 @@ Slow tests (pytest runner): over slow_test_s fails unless marked `@pytest.mark.s
 parallel run: re-run once serially, fails only if still over.
 """
 
+import configparser
 import importlib.util
 import json
 import os
@@ -26,12 +27,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PY = sys.executable
+PY_VERSION = sys.version_info[:2]
 RUNNERS = ("pytest", "unittest")
 
 
@@ -83,9 +86,37 @@ def tool(name):
     return found or name
 
 
+def branch_coverage():
+    """`branch` of the project's coverage [run] config is true (.coveragerc, setup.cfg,
+    tox.ini, pyproject.toml); unreadable files count as false."""
+    for name, section in ((".coveragerc", "run"), ("setup.cfg", "coverage:run"),
+                          ("tox.ini", "coverage:run")):
+        parser = configparser.ConfigParser()
+        try:
+            parser.read(ROOT / name, encoding="utf-8")
+            if parser.getboolean(section, "branch", fallback=False):
+                return True
+        except (configparser.Error, ValueError):
+            continue
+    try:
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    return pyproject.get("tool", {}).get("coverage", {}).get("run", {}).get("branch") is True
+
+
+def coverage_core():
+    """{"COVERAGE_CORE": "sysmon"} where sys.monitoring measures everything (Python >= 3.12,
+    branch coverage only from 3.14), else {}. Coverage < 7.4 ignores it."""
+    if PY_VERSION < (3, 12) or (PY_VERSION < (3, 14) and branch_coverage()):
+        return {}
+    return {"COVERAGE_CORE": "sysmon"}
+
+
 def tool_env():
-    """Environment of every tool: os.environ, PYTHONIOENCODING=utf-8, then Config.env."""
-    return {**os.environ, "PYTHONIOENCODING": "utf-8", **dict(CFG.env)}
+    """Environment of every tool: coverage_core() unless the caller set COVERAGE_CORE, then
+    os.environ, PYTHONIOENCODING=utf-8, Config.env."""
+    return {**coverage_core(), **os.environ, "PYTHONIOENCODING": "utf-8", **dict(CFG.env)}
 
 
 def has_module(name):
@@ -192,15 +223,20 @@ def added_lines():
     out = {}
     path = None
     test_dir = CFG.test_dir
-    for line in git_out("diff", "-U0", "--no-color", diff_base(), "--", test_dir).splitlines():
+    diff = git_out("-c", "core.quotePath=false", "diff", "-U0", "--no-color", diff_base(), "--",
+                   test_dir)
+    for line in diff.splitlines():
         if line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else None
+            # git appends a tab to a path with a space
+            path = line[6:].rstrip("\t") if line.startswith("+++ b/") else None
         elif line.startswith("@@") and path:
             m = re.search(r"\+(\d+)(?:,(\d+))?", line)
             start, count = int(m[1]), int(m[2] if m[2] is not None else 1)
             out.setdefault(path, set()).update(range(start, start + count))
-    for p in git_out("ls-files", "--others", "--exclude-standard", "--", test_dir).split():
-        out[p] = None
+    untracked = git_out("ls-files", "-z", "--others", "--exclude-standard", "--", test_dir)
+    for p in untracked.split("\0"):
+        if p:
+            out[p] = None
     return {p: v for p, v in out.items() if p.endswith(".py") and (ROOT / p).is_file()}
 
 
